@@ -2577,7 +2577,7 @@ src="https://www.facebook.com/tr?id=920421110921173&ev=PageView&noscript=1"
         company: '',
         message: 'BuyerIQ search request — ' + criteria
       };
-      fetch('https://real-estate-agentic-os-production.up.railway.app/lead', {
+      fetch('/lead', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)

@@ -38,6 +38,18 @@
   status = 301
   force = true
 
+# ── Lead capture → GoHighLevel (thin Netlify function) ──
+# Every lead form posts same-origin to /lead; this rewrite (status 200, so the
+# POST body + method pass through) hands it to netlify/functions/lead.js, which
+# verifies the honeypot + Turnstile and forwards clean leads to the GHL Inbound
+# Webhook (GHL_LEAD_WEBHOOK_URL env var). This is what decouples lead capture
+# from the Agentic OS backend — the forms no longer post to Railway.
+[[redirects]]
+  from = "/lead"
+  to = "/.netlify/functions/lead"
+  status = 200
+  force = true
+
 # ── Vanity / link-in-bio short URLs (speakable in videos & captions) ──
 # /start, /search, /rebalance already resolve natively as clean URLs
 # (Netlify serves start.html/search.html/rebalance.html at those paths),

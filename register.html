@@ -193,7 +193,7 @@
     var form = document.getElementById('reg-form');
     var doneEl = document.getElementById('reg-done');
     var submitBtn = document.getElementById('reg-submit');
-    var LEAD_URL = 'https://real-estate-agentic-os-production.up.railway.app/lead';
+    var LEAD_URL = '/lead'; // same-origin → netlify/functions/lead.js → GHL
 
     function err(input, msg) {
       var slot = input.closest('.fld') ? input.closest('.fld').querySelector('.f__err') : null;

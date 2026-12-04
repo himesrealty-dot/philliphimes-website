@@ -129,10 +129,12 @@ document.addEventListener('DOMContentLoaded', function () {
 
   document.querySelectorAll('.stat__number').forEach(el => statObserver.observe(el));
 
-  // Tagged lead-capture → FastAPI /lead (offer engine + speed-to-lead). A form opts
-  // in with data-lead-tag="<offer-tag>" (+ optional data-source); the contact form
-  // routes its tag off the subject dropdown. Non-tagged forms keep Netlify Forms.
-  const LEAD_API = 'https://real-estate-agentic-os-production.up.railway.app';
+  // Tagged lead-capture → same-origin /lead (netlify/functions/lead.js), which
+  // verifies the honeypot + Turnstile and forwards to the GoHighLevel Inbound
+  // Webhook; GHL runs speed-to-lead. A form opts in with data-lead-tag="<offer-tag>"
+  // (+ optional data-source); the contact form routes its tag off the subject
+  // dropdown. Non-tagged forms keep Netlify Forms. (Empty base → fetch('/lead').)
+  const LEAD_API = '';
 
   // Lead Intake Contract v1.2 — every lead carries a SIDE (buyer/seller/both) and an
   // INTENT (source + matching tag). Intent key → { side, intent }. Gap intents

@@ -1749,7 +1749,7 @@ src="https://www.facebook.com/tr?id=920421110921173&ev=PageView&noscript=1"
         'contact.lead_beds':  val('hidden-beds'),
         'contact.lead_baths': val('hidden-baths')
       };
-      fetch('https://real-estate-agentic-os-production.up.railway.app/lead', {
+      fetch('/lead', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)

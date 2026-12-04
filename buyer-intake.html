@@ -473,7 +473,7 @@ src="https://www.facebook.com/tr?id=920421110921173&ev=PageView&noscript=1"
           message: 'Buyer intake.\n' + note.join('\n')
         };
 
-        fetch('https://real-estate-agentic-os-production.up.railway.app/lead', {
+        fetch('/lead', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
