@@ -32,6 +32,12 @@
  *
  * ── OPTIONAL ──
  *
+ *   GHL_DETAILS_FIELD_ID  A GHL custom field's ID to receive the same detail
+ *                     summary that goes into the note (beds, address, extra
+ *                     fields, message). Set it so a workflow SMS/email can merge
+ *                     the detail via {{contact.<fieldKey>}} — notes are NOT
+ *                     mergeable, a custom field is. Unset = note only.
+ *
  *   TURNSTILE_SECRET  Cloudflare Turnstile secret key. When set AND a form
  *                     sends a Turnstile token, the token is verified server-side
  *                     and failing tokens are dropped silently. No form yet
@@ -48,6 +54,10 @@ const GHL_API_TOKEN = process.env.GHL_API_TOKEN || '';
 const GHL_LOCATION_ID = process.env.GHL_LOCATION_ID || '';
 const GHL_API_BASE = 'https://services.leadconnectorhq.com';
 const GHL_API_VERSION = '2021-07-28';
+// Optional: a GHL custom field (its field ID) to receive the same detail summary
+// that goes into the note, so it can be merged into an SMS / email the workflow
+// sends (notes are NOT mergeable; a custom field is). Leave unset to skip.
+const GHL_DETAILS_FIELD_ID = process.env.GHL_DETAILS_FIELD_ID || '';
 
 const TURNSTILE_SECRET = process.env.TURNSTILE_SECRET || '';
 const TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
@@ -189,13 +199,20 @@ function buildGhlContact(data) {
     body.tags = data.tags.split(',').map(s => s.trim()).filter(Boolean);
   }
 
+  // Mirror the note's detail into a custom field (when configured) so a workflow
+  // SMS/email can merge it — notes can't be merged, a custom field can.
+  if (GHL_DETAILS_FIELD_ID) {
+    const details = buildDetails(data);
+    if (details) body.customFields = [{ id: GHL_DETAILS_FIELD_ID, value: details }];
+  }
+
   return body;
 }
 
-// Assemble a single human-readable note from everything that isn't a core GHL
-// field: the `contact.<key>` custom fields, the message, and any other extra
-// top-level field a funnel sent. One token (`note`) regardless of the form.
-function buildNote(data) {
+// Collect the human-readable detail lines from everything that isn't a core GHL
+// field: the `contact.<key>` custom fields, any other extra top-level field a
+// funnel sent, and the message (last). Shared by the note and the custom field.
+function collectDetailLines(data) {
   const lines = [];
 
   const extras = (data.contact && typeof data.contact === 'object') ? data.contact : {};
@@ -212,13 +229,24 @@ function buildNote(data) {
   });
 
   const msg = String(data.message || '').trim();
+  if (msg) lines.push('Message: ' + msg);
 
-  if (!lines.length && !msg) return '';
+  return lines;
+}
 
-  let note = 'Website lead' + (data.source ? ' — ' + data.source : '');
-  if (lines.length) note += '\n' + lines.join('\n');
-  if (msg) note += '\nMessage: ' + msg;
-  return note;
+// A single human-readable note: a header plus every detail line. One token
+// (`note`) regardless of the form.
+function buildNote(data) {
+  const lines = collectDetailLines(data);
+  if (!lines.length) return '';
+  const header = 'Website lead' + (data.source ? ' — ' + data.source : '');
+  return header + '\n' + lines.join('\n');
+}
+
+// The same detail lines, headerless — for a GHL custom field that a workflow
+// SMS/email can merge (e.g. {{contact.lead_details}}).
+function buildDetails(data) {
+  return collectDetailLines(data).join('\n');
 }
 
 function ghlHeaders() {
