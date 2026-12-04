@@ -734,7 +734,7 @@ src="https://www.facebook.com/tr?id=920421110921173&ev=PageView&noscript=1"
     // Post to the Real Estate Agentic OS /lead endpoint (offer engine + speed-to-lead).
     // Contract v1.2: source=home-value, tags=[seller, home-value] → Caitlyn follows up
     // (SMS + speed-to-lead call). Replaces the old direct GHL webhook.
-    const LEAD_API = 'https://real-estate-agentic-os-production.up.railway.app';
+    const LEAD_API = ''; // same-origin → /lead → netlify/functions/lead.js → GHL
 
     const form = document.getElementById('trumarket-form');
     const successEl = document.getElementById('tm-success');

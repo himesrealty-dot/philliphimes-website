@@ -225,7 +225,7 @@
         if (community) payload['contact.lead_community'] = community;
         if (btn) { btn.textContent = 'Sending...'; btn.disabled = true; }
         try {
-          var r = await fetch(NEWBUILDIQ_API + '/lead', {
+          var r = await fetch('/lead', { // same-origin → netlify/functions/lead.js → GHL
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
