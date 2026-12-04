@@ -11,9 +11,12 @@
  * This replaces the website's dependency on the Agentic OS /lead backend.
  * It does NO outbound messaging — that is GHL's job now. Standard fields are
  * forwarded as top-level keys (full_name/first_name/last_name/email/phone/
- * consent/source/tags/message), per Lead Intake Contract v1.3.1. Custom-field
- * inputs named `contact.<key>` are nested under a real `contact` object so GHL
- * can address them as {{inboundWebhookRequest.contact.<key>}} (see cleanPayload).
+ * consent/source/tags/message), per Lead Intake Contract v1.3.1. The function
+ * also derives `side` (buyer/seller/both), `intent` (= source) and `tags_csv`
+ * (the tags as a comma-separated string) as plain top-level values GHL can map
+ * directly — it can't address the `tags` array. Custom-field inputs named
+ * `contact.<key>` are nested under a real `contact` object so GHL can address
+ * them as {{inboundWebhookRequest.contact.<key>}} (see cleanPayload).
  *
  * ── REQUIRED ENV VARS (Netlify → Site settings → Environment variables) ──
  *
@@ -145,6 +148,26 @@ function cleanPayload(data) {
     }
     out[k] = data[k];
   });
+  // Expose side + intent + a comma-joined tag string as plain top-level values
+  // so GHL's Inbound Webhook can map them directly: GHL can't address an array,
+  // and the side (buyer/seller/both) otherwise lives only inside the tags array.
+  //   - intent: what the lead wants (= source, per contract)
+  //   - side:   who they are (buyer/seller/both)
+  //   - tags_csv: "buyer, showing-request, src:..." — drop straight into GHL's
+  //     Tags field and it splits into individual tags
+  // The original `tags` array is kept as-is for back-compat / future use.
+  const SIDES = new Set(['buyer', 'seller', 'both']);
+  if (Array.isArray(out.tags)) {
+    const side = out.tags.map(String).find(t => SIDES.has(t.trim().toLowerCase()));
+    if (side) out.side = side;
+    out.tags_csv = out.tags.map(String).join(', ');
+  } else if (typeof out.tags === 'string' && out.tags.trim()) {
+    out.tags_csv = out.tags.trim();
+    const side = out.tags.split(',').map(s => s.trim()).find(t => SIDES.has(t.toLowerCase()));
+    if (side) out.side = side;
+  }
+  if (out.source && out.intent == null) out.intent = out.source;
+
   if (Object.keys(contact).length) out.contact = contact;
   return out;
 }
