@@ -4,46 +4,51 @@
  *
  * The single capture point for every website lead form. Forms post here
  * (same-origin /lead → this function via netlify.toml rewrite); the function
- * verifies spam protection and forwards the clean lead to a GoHighLevel
- * Inbound Webhook. GHL creates/updates the contact and runs Phil's existing
- * speed-to-lead workflow (instant text + call reminders).
+ * verifies spam protection, then writes a COMPLETE contact straight into
+ * GoHighLevel via its REST API (contacts/upsert). The contact arrives already
+ * shaped — name, email, phone, a real `tags` array, `source`, and a note
+ * holding every extra form field. A GHL "Contact Tag" trigger (e.g. the
+ * `seller` / `buyer` tag) then fires Phil's speed-to-lead workflow.
  *
- * This replaces the website's dependency on the Agentic OS /lead backend.
- * It does NO outbound messaging — that is GHL's job now. Standard fields are
- * forwarded as top-level keys (full_name/first_name/last_name/email/phone/
- * consent/source/tags/message), per Lead Intake Contract v1.3.1. The function
- * also derives `side` (buyer/seller/both), `intent` (= source) and `tags_csv`
- * (the tags as a comma-separated string) as plain top-level values GHL can map
- * directly — it can't address the `tags` array. Custom-field inputs named
- * `contact.<key>` are nested under a real `contact` object so GHL can address
- * them as {{inboundWebhookRequest.contact.<key>}} (see cleanPayload).
+ * This replaces the website's dependency on the Agentic OS /lead backend, and
+ * replaces the earlier Inbound-Webhook path: tagging/parsing no longer happens
+ * inside a GHL workflow — the contact is built here, so new funnels just send
+ * fields and GHL reacts to tags. It does NO outbound messaging — that is GHL's
+ * job. Standard fields (full_name/first_name/last_name/email/phone/consent/
+ * source/tags/message) follow Lead Intake Contract v1.3.1. Custom-field inputs
+ * named `contact.<key>` are collected and written into a contact NOTE (humanized
+ * labels), so any funnel's extra fields are captured with zero GHL setup.
  *
  * ── REQUIRED ENV VARS (Netlify → Site settings → Environment variables) ──
  *
- *   GHL_LEAD_WEBHOOK_URL   The GoHighLevel workflow "Inbound Webhook" trigger
- *                          URL. Clean leads are POSTed here as JSON. If unset,
- *                          the function fails safe (503) and logs — it never
- *                          crashes, and the browser falls back to its mailto
- *                          path so a lead is never lost.
+ *   GHL_API_TOKEN     GoHighLevel Private Integration Token (starts "pit-…").
+ *                     Create in GHL → Settings → Private Integrations, with
+ *                     Contacts read+write scope. Treated as a secret; never
+ *                     logged. If unset, the function fails safe (503) and the
+ *                     browser falls back to its mailto path so a lead is never
+ *                     lost.
+ *   GHL_LOCATION_ID   The GHL location (sub-account) id the contact belongs to.
+ *                     Also required; same fail-safe behavior if unset.
  *
  * ── OPTIONAL ──
  *
- *   TURNSTILE_SECRET       Cloudflare Turnstile secret key. When set AND a form
- *                          sends a Turnstile token, the token is verified
- *                          server-side and failing tokens are dropped silently.
- *                          NOTE: as of this writing no form yet renders a
- *                          Turnstile widget, so no token is sent — the function
- *                          fails OPEN (honeypot only) so real leads are never
- *                          lost while the widget is being wired. Wiring the
- *                          client widget is a follow-up (see the PR).
+ *   TURNSTILE_SECRET  Cloudflare Turnstile secret key. When set AND a form
+ *                     sends a Turnstile token, the token is verified server-side
+ *                     and failing tokens are dropped silently. No form yet
+ *                     renders a Turnstile widget, so the function fails OPEN
+ *                     (honeypot only) until the widget is wired (see the PR).
  *
- * Spam protection active today: the hidden `company` / `bot-field` honeypot
- * (same convention the forms already use), enforced both client-side and here.
+ * Spam protection active today: the hidden `company` / `bot-field` honeypot,
+ * enforced both client-side and here.
  */
 
 'use strict';
 
-const GHL_WEBHOOK_URL = process.env.GHL_LEAD_WEBHOOK_URL || '';
+const GHL_API_TOKEN = process.env.GHL_API_TOKEN || '';
+const GHL_LOCATION_ID = process.env.GHL_LOCATION_ID || '';
+const GHL_API_BASE = 'https://services.leadconnectorhq.com';
+const GHL_API_VERSION = '2021-07-28';
+
 const TURNSTILE_SECRET = process.env.TURNSTILE_SECRET || '';
 const TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
 
@@ -52,6 +57,13 @@ const HONEYPOT_FIELDS = ['company', 'bot-field'];
 // Turnstile token field names a form might use (Cloudflare's widget default
 // is `cf-turnstile-response`).
 const TURNSTILE_FIELDS = ['cf-turnstile-response', 'turnstile_token', 'turnstileToken'];
+
+// Core lead keys handled explicitly when building the GHL contact / note. Any
+// OTHER top-level key a funnel sends is swept into the note so nothing is lost.
+const CORE_FIELDS = new Set([
+  'full_name', 'first_name', 'last_name', 'email', 'phone',
+  'consent', 'source', 'tags', 'message', 'contact'
+]);
 
 const ALLOWED_ORIGINS = [
   'https://philliphimes.com',
@@ -123,18 +135,9 @@ async function verifyTurnstile(token, remoteip) {
   }
 }
 
-// Build the forwarded payload: everything the form sent, minus the spam-guard
-// fields (honeypot + Turnstile token), which GHL has no use for.
-//
-// Custom fields arrive as flat inputs named `contact.<key>` (Lead Intake
-// Contract convention). A flat key with a literal dot in its name is NOT
-// addressable from a GHL Inbound Webhook action — GHL resolves references by
-// dot-path (`{{inboundWebhookRequest.contact.lead_property_city}}`), so it
-// treats `contact` as a nested object and never finds a flat dotted key. So we
-// nest every `contact.<key>` under a real `contact` object (prefix stripped);
-// then `{{inboundWebhookRequest.contact.<key>}}` resolves. The flat dotted keys
-// are dropped (nothing consumes them now that the Agentic OS /lead is bypassed,
-// and they can't be mapped anyway). Standard top-level fields are untouched.
+// Collect the submission, minus spam-guard fields. Custom-field inputs named
+// `contact.<key>` are nested under a `contact` object (prefix stripped) so they
+// can be written into the note. Standard top-level fields pass through.
 function cleanPayload(data) {
   const out = {};
   const contact = {};
@@ -148,28 +151,83 @@ function cleanPayload(data) {
     }
     out[k] = data[k];
   });
-  // Expose side + intent + a comma-joined tag string as plain top-level values
-  // so GHL's Inbound Webhook can map them directly: GHL can't address an array,
-  // and the side (buyer/seller/both) otherwise lives only inside the tags array.
-  //   - intent: what the lead wants (= source, per contract)
-  //   - side:   who they are (buyer/seller/both)
-  //   - tags_csv: "buyer, showing-request, src:..." — drop straight into GHL's
-  //     Tags field and it splits into individual tags
-  // The original `tags` array is kept as-is for back-compat / future use.
-  const SIDES = new Set(['buyer', 'seller', 'both']);
-  if (Array.isArray(out.tags)) {
-    const side = out.tags.map(String).find(t => SIDES.has(t.trim().toLowerCase()));
-    if (side) out.side = side;
-    out.tags_csv = out.tags.map(String).join(', ');
-  } else if (typeof out.tags === 'string' && out.tags.trim()) {
-    out.tags_csv = out.tags.trim();
-    const side = out.tags.split(',').map(s => s.trim()).find(t => SIDES.has(t.toLowerCase()));
-    if (side) out.side = side;
-  }
-  if (out.source && out.intent == null) out.intent = out.source;
-
   if (Object.keys(contact).length) out.contact = contact;
   return out;
+}
+
+// Turn "lead_property_address" → "Property Address", "sms_consent" → "Sms Consent".
+function humanizeKey(k) {
+  return String(k)
+    .replace(/^lead_/, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase())
+    .trim();
+}
+
+// Build the GHL contacts/upsert body from the cleaned payload. Only the fields
+// GHL understands natively go here; everything else lands in the note.
+function buildGhlContact(data) {
+  const body = { locationId: GHL_LOCATION_ID };
+
+  const first = String(data.first_name || '').trim();
+  const last = String(data.last_name || '').trim();
+  const full = String(data.full_name || '').trim();
+  if (first) body.firstName = first;
+  if (last) body.lastName = last;
+  if (!first && !last && full) body.name = full;
+
+  const email = String(data.email || '').trim();
+  const phone = String(data.phone || '').trim();
+  if (email) body.email = email;
+  if (phone) body.phone = phone;
+
+  if (data.source) body.source = String(data.source);
+
+  if (Array.isArray(data.tags) && data.tags.length) {
+    body.tags = data.tags.map(String).map(s => s.trim()).filter(Boolean);
+  } else if (typeof data.tags === 'string' && data.tags.trim()) {
+    body.tags = data.tags.split(',').map(s => s.trim()).filter(Boolean);
+  }
+
+  return body;
+}
+
+// Assemble a single human-readable note from everything that isn't a core GHL
+// field: the `contact.<key>` custom fields, the message, and any other extra
+// top-level field a funnel sent. One token (`note`) regardless of the form.
+function buildNote(data) {
+  const lines = [];
+
+  const extras = (data.contact && typeof data.contact === 'object') ? data.contact : {};
+  Object.keys(extras).forEach(k => {
+    const v = String(extras[k] == null ? '' : extras[k]).trim();
+    if (v) lines.push(humanizeKey(k) + ': ' + v);
+  });
+
+  // Any non-core top-level field (future funnels may add their own).
+  Object.keys(data).forEach(k => {
+    if (CORE_FIELDS.has(k)) return;
+    const v = String(data[k] == null ? '' : data[k]).trim();
+    if (v) lines.push(humanizeKey(k) + ': ' + v);
+  });
+
+  const msg = String(data.message || '').trim();
+
+  if (!lines.length && !msg) return '';
+
+  let note = 'Website lead' + (data.source ? ' — ' + data.source : '');
+  if (lines.length) note += '\n' + lines.join('\n');
+  if (msg) note += '\nMessage: ' + msg;
+  return note;
+}
+
+function ghlHeaders() {
+  return {
+    'Authorization': 'Bearer ' + GHL_API_TOKEN,
+    'Version': GHL_API_VERSION,
+    'Content-Type': 'application/json',
+    'Accept': 'application/json'
+  };
 }
 
 // ── HANDLER ──────────────────────────────────────────────────────────────────
@@ -223,34 +281,55 @@ exports.handler = async (event) => {
     return respond(400, { error: 'missing_contact' }, origin);
   }
 
-  // ── Forward to GHL. ────────────────────────────────────────────────────────
-  if (!GHL_WEBHOOK_URL) {
+  // ── Push to GHL via API. ─────────────────────────────────────────────────
+  if (!GHL_API_TOKEN || !GHL_LOCATION_ID) {
     // Fail safe: don't crash, don't 500. The browser's catch() falls back to a
     // mailto so the lead still reaches Phil, and this logs loudly for setup.
-    console.error('[lead] GHL_LEAD_WEBHOOK_URL is not set — cannot forward lead. '
-      + 'Set it in Netlify env. Lead was NOT captured to GHL.');
+    console.error('[lead] GHL_API_TOKEN / GHL_LOCATION_ID not set — cannot push lead. '
+      + 'Set them in Netlify env. Lead was NOT captured to GHL.');
     return respond(503, { error: 'unavailable' }, origin);
   }
 
-  const payload = cleanPayload(data);
+  const clean = cleanPayload(data);
+  const contactBody = buildGhlContact(clean);
 
+  let contactId = '';
   try {
-    const r = await fetch(GHL_WEBHOOK_URL, {
+    const r = await fetch(GHL_API_BASE + '/contacts/upsert', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
+      headers: ghlHeaders(),
+      body: JSON.stringify(contactBody)
     });
     if (!r.ok) {
-      // Log status only — never the lead's PII.
-      console.error('[lead] GHL webhook returned ' + r.status);
+      // Log status only — never the lead's PII or the token.
+      console.error('[lead] GHL upsert returned ' + r.status);
       return respond(502, { error: 'capture_failed' }, origin);
     }
+    const out = await r.json().catch(() => ({}));
+    contactId = (out && out.contact && out.contact.id) || out.id || '';
   } catch (err) {
-    console.error('[lead] GHL webhook request failed:', err.message);
+    console.error('[lead] GHL upsert request failed:', err.message);
     return respond(502, { error: 'capture_failed' }, origin);
   }
 
-  // Minimal, non-PII debug breadcrumb.
-  console.log('[lead] forwarded to GHL — source=' + (payload.source || 'n/a'));
+  // ── Attach the extra form fields as a note. Non-fatal: the contact already
+  //    exists, so a note failure must not fail the lead. ──────────────────────
+  const noteText = buildNote(clean);
+  if (contactId && noteText) {
+    try {
+      const nr = await fetch(GHL_API_BASE + '/contacts/' + contactId + '/notes', {
+        method: 'POST',
+        headers: ghlHeaders(),
+        body: JSON.stringify({ body: noteText })
+      });
+      if (!nr.ok) console.error('[lead] GHL note returned ' + nr.status);
+    } catch (err) {
+      console.error('[lead] GHL note request failed:', err.message);
+    }
+  }
+
+  // Minimal, non-PII breadcrumb.
+  console.log('[lead] pushed to GHL — source=' + (clean.source || 'n/a')
+    + ' contact=' + (contactId ? 'ok' : 'unknown'));
   return respond(200, { ok: true }, origin);
 };
