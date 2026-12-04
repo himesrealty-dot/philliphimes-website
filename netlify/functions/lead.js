@@ -32,11 +32,13 @@
  *
  * ── OPTIONAL ──
  *
- *   GHL_DETAILS_FIELD_ID  A GHL custom field's ID to receive the same detail
- *                     summary that goes into the note (beds, address, extra
- *                     fields, message). Set it so a workflow SMS/email can merge
- *                     the detail via {{contact.<fieldKey>}} — notes are NOT
- *                     mergeable, a custom field is. Unset = note only.
+ *   GHL_DETAILS_FIELD_ID  A GHL custom field's ID *or key* (e.g.
+ *                     "contact.lead_details") to receive the same detail summary
+ *                     that goes into the note (beds, address, extra fields,
+ *                     message), via a non-fatal PUT after upsert. Set it so a
+ *                     workflow SMS/email can merge the detail via
+ *                     {{contact.<fieldKey>}} — notes are NOT mergeable, a custom
+ *                     field is. Unset = note only.
  *
  *   TURNSTILE_SECRET  Cloudflare Turnstile secret key. When set AND a form
  *                     sends a Turnstile token, the token is verified server-side
@@ -199,14 +201,18 @@ function buildGhlContact(data) {
     body.tags = data.tags.split(',').map(s => s.trim()).filter(Boolean);
   }
 
-  // Mirror the note's detail into a custom field (when configured) so a workflow
-  // SMS/email can merge it — notes can't be merged, a custom field can.
-  if (GHL_DETAILS_FIELD_ID) {
-    const details = buildDetails(data);
-    if (details) body.customFields = [{ id: GHL_DETAILS_FIELD_ID, value: details }];
-  }
-
   return body;
+}
+
+// GHL_DETAILS_FIELD_ID may hold either a custom field's ID (opaque, mixed-case)
+// or its key (e.g. "contact.lead_details" / "lead_details"). Detect which so we
+// send the right property. The value is sent under fieldValue (official),
+// field_value (deprecated) and value (some accounts) for max compatibility.
+function detailsCustomField(details) {
+  const ref = GHL_DETAILS_FIELD_ID;
+  const asKey = /[.]/.test(ref) || /^[a-z0-9_]+$/.test(ref);
+  const id = asKey ? { key: ref } : { id: ref };
+  return { ...id, fieldValue: details, field_value: details, value: details };
 }
 
 // Collect the human-readable detail lines from everything that isn't a core GHL
@@ -338,6 +344,25 @@ exports.handler = async (event) => {
   } catch (err) {
     console.error('[lead] GHL upsert request failed:', err.message);
     return respond(502, { error: 'capture_failed' }, origin);
+  }
+
+  // ── Write the detail summary into a custom field (non-fatal; contact already
+  //    exists). Kept OUT of the upsert so a custom-field format issue can never
+  //    break lead capture. Lets a workflow SMS/email merge the detail. ─────────
+  if (contactId && GHL_DETAILS_FIELD_ID) {
+    const details = buildDetails(clean);
+    if (details) {
+      try {
+        const cr = await fetch(GHL_API_BASE + '/contacts/' + contactId, {
+          method: 'PUT',
+          headers: ghlHeaders(),
+          body: JSON.stringify({ customFields: [detailsCustomField(details)] })
+        });
+        if (!cr.ok) console.error('[lead] GHL custom-field update returned ' + cr.status);
+      } catch (err) {
+        console.error('[lead] GHL custom-field update failed:', err.message);
+      }
+    }
   }
 
   // ── Attach the extra form fields as a note. Non-fatal: the contact already
