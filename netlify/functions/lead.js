@@ -9,10 +9,11 @@
  * speed-to-lead workflow (instant text + call reminders).
  *
  * This replaces the website's dependency on the Agentic OS /lead backend.
- * It does NO outbound messaging — that is GHL's job now. The payload shape is
- * preserved verbatim from Lead Intake Contract v1.3.1 (full_name/first_name/
- * last_name/email/phone/consent/source/tags/message + any contact.<key>
- * custom-field inputs), so Phil's GHL workflow can map the same fields.
+ * It does NO outbound messaging — that is GHL's job now. Standard fields are
+ * forwarded as top-level keys (full_name/first_name/last_name/email/phone/
+ * consent/source/tags/message), per Lead Intake Contract v1.3.1. Custom-field
+ * inputs named `contact.<key>` are nested under a real `contact` object so GHL
+ * can address them as {{inboundWebhookRequest.contact.<key>}} (see cleanPayload).
  *
  * ── REQUIRED ENV VARS (Netlify → Site settings → Environment variables) ──
  *
@@ -121,10 +122,30 @@ async function verifyTurnstile(token, remoteip) {
 
 // Build the forwarded payload: everything the form sent, minus the spam-guard
 // fields (honeypot + Turnstile token), which GHL has no use for.
+//
+// Custom fields arrive as flat inputs named `contact.<key>` (Lead Intake
+// Contract convention). A flat key with a literal dot in its name is NOT
+// addressable from a GHL Inbound Webhook action — GHL resolves references by
+// dot-path (`{{inboundWebhookRequest.contact.lead_property_city}}`), so it
+// treats `contact` as a nested object and never finds a flat dotted key. So we
+// nest every `contact.<key>` under a real `contact` object (prefix stripped);
+// then `{{inboundWebhookRequest.contact.<key>}}` resolves. The flat dotted keys
+// are dropped (nothing consumes them now that the Agentic OS /lead is bypassed,
+// and they can't be mapped anyway). Standard top-level fields are untouched.
 function cleanPayload(data) {
   const out = {};
+  const contact = {};
   const drop = new Set([...HONEYPOT_FIELDS, ...TURNSTILE_FIELDS]);
-  Object.keys(data).forEach(k => { if (!drop.has(k)) out[k] = data[k]; });
+  Object.keys(data).forEach(k => {
+    if (drop.has(k)) return;
+    if (k.indexOf('contact.') === 0) {
+      const key = k.slice('contact.'.length);
+      if (key) contact[key] = data[k];
+      return;
+    }
+    out[k] = data[k];
+  });
+  if (Object.keys(contact).length) out.contact = contact;
   return out;
 }
 
